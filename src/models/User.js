@@ -206,8 +206,8 @@ userSchema.methods.generateAuthToken = function() {
       email: this.email,
       role: this.role
     },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN }
+    process.env.JWT_SECRET || 'fallback-secret-key',
+    { expiresIn: process.env.JWT_EXPIRES_IN || '24h' }
   );
 };
 
@@ -215,8 +215,8 @@ userSchema.methods.generateAuthToken = function() {
 userSchema.methods.generateRefreshToken = function() {
   return jwt.sign(
     { id: this._id },
-    process.env.JWT_REFRESH_SECRET,
-    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN }
+    process.env.JWT_REFRESH_SECRET || 'fallback-refresh-secret',
+    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
   );
 };
 

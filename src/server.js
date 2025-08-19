@@ -6,7 +6,7 @@ const compression = require('compression');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const { createServer } = require('http');
-const { Server } = require('socket.io');
+const { Server: SocketIOServer } = require('socket.io');
 
 // Import configurations and utilities
 const database = require('./config/database');
@@ -23,36 +23,63 @@ const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
 const flightRoutes = require('./routes/flights');
 const bookingRoutes = require('./routes/bookings');
+const bookingSessionRoutes = require('./routes/bookingSessions');
+const completedBookingRoutes = require('./routes/completedBookings');
 const adminRoutes = require('./routes/admin');
+const notificationRoutes = require('./routes/notifications');
+
+// Import services
+const NotificationService = require('./services/notificationService');
+const sessionCleanupJob = require('./jobs/sessionCleanup');
 
 class Server {
   constructor() {
     this.app = express();
     this.server = createServer(this.app);
-    this.io = new Server(this.server, {
+    this.io = new SocketIOServer(this.server, {
       cors: {
-        origin: process.env.CORS_ORIGIN || "http://localhost:3073",
+        origin: process.env.SOCKET_IO_CORS_ORIGIN || "http://localhost:3000",
         methods: ["GET", "POST"]
       }
     });
-    this.port = process.env.PORT || 3071;
+    this.port = process.env.PORT || 5000;
+    this.notificationService = null;
     
     this.initializeMiddleware();
     this.initializeRoutes();
     this.initializeErrorHandling();
     this.initializeSocketIO();
+    this.initializeServices();
   }
 
   initializeMiddleware() {
-    // Security middleware
+    // Security middleware with proper CSP
     this.app.use(helmet({
       crossOriginEmbedderPolicy: false,
-      contentSecurityPolicy: false
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+          scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+          fontSrc: ["'self'", "https://fonts.gstatic.com"],
+          imgSrc: ["'self'", "data:", "https:"],
+          connectSrc: ["'self'", "ws:", "wss:"],
+        },
+      },
+      hsts: {
+        maxAge: 31536000,
+        includeSubDomains: true,
+        preload: true
+      }
     }));
 
     // CORS configuration
+    const allowedOrigins = process.env.ALLOWED_ORIGINS 
+      ? process.env.ALLOWED_ORIGINS.split(',')
+      : ['http://localhost:3000', 'http://localhost:5173'];
+      
     this.app.use(cors({
-      origin: process.env.CORS_ORIGIN || "http://localhost:3073",
+      origin: allowedOrigins,
       credentials: true,
       optionsSuccessStatus: 200
     }));
@@ -115,10 +142,12 @@ class Server {
     // Add response time header
     this.app.use((req, res, next) => {
       const start = Date.now();
-      res.on('finish', () => {
+      const originalSend = res.send;
+      res.send = function(data) {
         const duration = Date.now() - start;
         res.setHeader('X-Response-Time', `${duration}ms`);
-      });
+        originalSend.call(this, data);
+      };
       next();
     });
   }
@@ -147,24 +176,29 @@ class Server {
         description: 'Comprehensive flight booking backend API',
         documentation: '/api/docs',
         endpoints: {
-          auth: '/api/auth',
-          users: '/api/users',
-          flights: '/api/flights',
-          bookings: '/api/bookings',
-          admin: '/api/admin'
+          auth: '/api/v1/auth',
+          users: '/api/v1/users',
+          flights: '/api/v1/flights',
+          bookings: '/api/v1/bookings',
+          'booking-sessions': '/api/v1/booking-sessions',
+          'completed-bookings': '/api/v1/completed-bookings',
+          notifications: '/api/v1/notifications',
+          admin: '/api/v1/admin'
         }
       });
     });
 
     // API routes
-    const apiVersion = process.env.API_VERSION || 'v1';
-    const apiPrefix = `/api/${apiVersion}`;
+    const apiPrefix = '/api/v1';
 
     this.app.use(`${apiPrefix}/auth`, authRoutes);
     this.app.use(`${apiPrefix}/users`, userRoutes);
+    this.app.use(`${apiPrefix}/booking-sessions`, authMiddleware.optionalAuth, bookingSessionRoutes);
     this.app.use(`${apiPrefix}/flights`, flightRoutes);
     this.app.use(`${apiPrefix}/bookings`, bookingRoutes);
+    this.app.use(`${apiPrefix}/completed-bookings`, completedBookingRoutes);
     this.app.use(`${apiPrefix}/admin`, adminRoutes);
+    this.app.use(`${apiPrefix}/notifications`, notificationRoutes);
 
     // Root redirect
     this.app.get('/', (req, res) => {
@@ -244,8 +278,29 @@ class Server {
     this.app.set('io', this.io);
   }
 
+  initializeServices() {
+    // Initialize notification service
+    this.notificationService = new NotificationService(this.io, redis);
+    
+    // Store service instance for use in routes
+    this.app.set('notificationService', this.notificationService);
+    
+    // Initialize the service
+    this.notificationService.initialize().catch(error => {
+      logger.error('Failed to initialize notification service:', error);
+    });
+
+    // Start session cleanup job
+    sessionCleanupJob.start();
+  }
+
   async gracefulShutdown(signal) {
     logger.info(`${signal} received. Shutting down gracefully...`);
+    
+    // Cleanup notification service
+    if (this.notificationService) {
+      await this.notificationService.cleanup();
+    }
     
     // Close server
     this.server.close(() => {
@@ -279,7 +334,7 @@ class Server {
       logger.info(`🌍 Environment: ${process.env.NODE_ENV}`);
       
       if (process.env.NODE_ENV === 'development') {
-        logger.info(`🔗 Frontend URL: ${process.env.CORS_ORIGIN}`);
+        logger.info(`🔗 Frontend URL: ${process.env.CLIENT_URL || 'http://localhost:3000'}`);
       }
     });
 
